@@ -1,57 +1,64 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
+	"html/template"
+	"io"
 	"log"
 	"net/http"
+	"os"
 
-	"github.com/auth0/go-jwt-middleware/v3"
-	"github.com/auth0/go-jwt-middleware/v3/validator"
+	"github.com/gorilla/sessions"
+	"github.com/joho/godotenv"
+	"github.com/labstack/echo-contrib/session"
+	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 )
 
-var handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-	// Type-safe claims retrieval with generics
-	claims, err := jwtmiddleware.GetClaims[*validator.ValidatedClaims](r.Context())
-	if err != nil {
-		http.Error(w, "failed to get claims", http.StatusInternalServerError)
-		return
-	}
+// TemplateRenderer is a custom html/template renderer for Echo.
+type TemplateRenderer struct {
+	templates *template.Template
+}
 
-	payload, err := json.Marshal(claims)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(payload)
-})
+func (t *TemplateRenderer) Render(w io.Writer, name string, data interface{}, c echo.Context) error {
+	return t.templates.ExecuteTemplate(w, name, data)
+}
 
 func main() {
-	keyFunc := func(ctx context.Context) (any, error) {
-		// Our token must be signed using this secret
-		return []byte("secret"), nil
+	if err := godotenv.Load(); err != nil {
+		log.Println("No .env file found, using environment variables")
 	}
 
-	// Create validator with options pattern
-	jwtValidator, err := validator.New(
-		validator.WithKeyFunc(keyFunc),
-		validator.WithAlgorithm(validator.HS256),
-		validator.WithIssuer("go-jwt-middleware-example"),
-		validator.WithAudience("audience-example"),
-	)
+	auth, err := NewAuthenticator()
 	if err != nil {
-		log.Fatalf("failed to set up the validator: %v", err)
+		log.Fatalf("Failed to initialize authenticator: %v", err)
 	}
 
-	// Create middleware with options pattern
-	middleware, err := jwtmiddleware.New(
-		jwtmiddleware.WithValidator(jwtValidator),
-	)
-	if err != nil {
-		log.Fatalf("failed to set up the middleware: %v", err)
-	}
+	e := echo.New()
 
-	http.ListenAndServe("0.0.0.0:3000", middleware.CheckJWT(handler))
+	// Template renderer
+	renderer := &TemplateRenderer{
+		templates: template.Must(template.ParseGlob("templates/*.html")),
+	}
+	e.Renderer = renderer
+
+	// Middleware
+	e.Use(middleware.Logger())
+	e.Use(middleware.Recover())
+	e.Use(session.Middleware(sessions.NewCookieStore([]byte(os.Getenv("SESSION_SECRET")))))
+
+	// Routes
+	e.GET("/", func(c echo.Context) error {
+		return c.Render(http.StatusOK, "home.html", nil)
+	})
+	e.GET("/login", loginHandler(auth))
+	e.GET("/signup", signupHandler(auth))
+	e.GET("/callback", callbackHandler(auth))
+	e.GET("/logout", logoutHandler)
+
+	// Protected routes
+	userGroup := e.Group("", RequireAuth)
+	userGroup.GET("/user", userHandler)
+	userGroup.GET("/api/user", userAPIHandler)
+
+	e.Logger.Fatal(e.Start(":3000"))
 }
